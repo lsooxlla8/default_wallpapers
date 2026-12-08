@@ -5,6 +5,18 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const exec = promisify(execFile);
 const run = (file, args) => exec(file, args, {windowsHide: true, timeout: 30000, maxBuffer: 2 * 1024 * 1024});
+async function callPlasma(script, command = run) {
+  let last;
+  for (const qdbus of ['qdbus6', 'qdbus-qt6', 'qdbus', 'qdbus-qt5']) {
+    try {
+      return await command(qdbus, ['org.kde.plasmashell', '/PlasmaShell', 'org.kde.PlasmaShell.evaluateScript', script]);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      last = error;
+    }
+  }
+  throw last;
+}
 async function applyWindows(works, stateDir, helper) {
   const manifest = path.join(stateDir, 'windows-displays.json');
   await fs.writeFile(manifest, JSON.stringify(works.map(w => ({path: w.path, ...w.physical}))));
@@ -17,9 +29,8 @@ async function applyLinux(works, env = process.env, command = run) {
   if (/kde|plasma/.test(desktop)) {
     const entries = works.map(w => ({screen: w.index, uri: pathToFileURL(w.path).href}));
     const script = `var items=${JSON.stringify(entries)}; var ds=desktops(); for(var i=0;i<ds.length;i++){var d=ds[i];var p=items.filter(function(x){return x.screen===d.screen;})[0]||items[0];d.wallpaperPlugin='org.kde.image';d.currentConfigGroup=['Wallpaper','org.kde.image','General'];d.writeConfig('Image',p.uri);}`;
-    let last;
-    for (const qdbus of ['qdbus6', 'qdbus', 'qdbus-qt5']) { try { await command(qdbus, ['org.kde.plasmashell', '/PlasmaShell', 'org.kde.PlasmaShell.evaluateScript', script]); return ''; } catch (e) { last = e; if (e.code !== 'ENOENT') throw e; } }
-    throw last;
+    await callPlasma(script, command);
+    return '';
   }
   if (/xfce/.test(desktop)) {
     const {stdout} = await command('xfconf-query', ['-c', 'xfce4-desktop', '-l']);

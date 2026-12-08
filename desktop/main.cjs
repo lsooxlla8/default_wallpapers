@@ -12,16 +12,25 @@ const qaArg = process.argv.indexOf('--smoke-out');
 const qa = qaArg >= 0 ? path.resolve(process.argv[qaArg + 1]) : path.join(root, 'qa');
 if (smoke) app.setPath('userData', path.join(qa, 'app-data'));
 app.setName('default_wallpaper');
+const plasmaWidget = !smoke && process.platform === 'linux' && process.env.DEFAULT_WALLPAPER_PLASMA_WIDGET === '1';
+const commandAction = process.argv.includes('--generate') ? 'generate' : process.argv.includes('--save') ? 'save' : 'settings';
 let prefs, current, tray, preferencesWindow, controlWindow, timer, busy = false, error = '', status = '', pendingRefresh = false;
+let trayMenuState = '';
 const windows = new Set();
 const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
 const currentFile = () => path.join(app.getPath('userData'), 'current.json');
 const readJSON = async file => { try { return JSON.parse(await fs.readFile(file, 'utf8')); } catch { return null; } };
 const state = () => ({platform: process.platform, settings: prefs, pictures: app.getPath('pictures'), busy, hasWork: Boolean(current?.works?.length), error, status});
 function publish() {
-  if(preferencesWindow&&!preferencesWindow.isDestroyed())preferencesWindow.setContentSize(560,292+(prefs.photoSource==='folder'?22:0)+(error?44:0));
+  if (preferencesWindow && !preferencesWindow.isDestroyed()) {
+    const height = 292 + (prefs.photoSource === 'folder' ? 22 : 0) + (error ? 44 : 0);
+    if (preferencesWindow.getContentSize()[1] !== height) preferencesWindow.setContentSize(560, height);
+  }
   for (const win of windows) if (!win.isDestroyed()) win.webContents.send('changed', state());
-  if (tray) tray.setContextMenu(Menu.buildFromTemplate([
+  const menuState = JSON.stringify([busy, Boolean(current?.works?.length), error]);
+  if (!tray || menuState === trayMenuState) return;
+  trayMenuState = menuState;
+  tray.setContextMenu(Menu.buildFromTemplate([
     {label: busy ? 'Generating…' : 'Generate', enabled: !busy, click: () => safely(generate())},
     {label: 'Save sketch + PNG', enabled: !busy && Boolean(current?.works?.length), click: () => safely(save())},
     {type: 'separator'}, {label: 'Settings…', click: showSettings},
@@ -45,13 +54,34 @@ function showSettings() {
   } else { preferencesWindow.show(); preferencesWindow.focus(); }
 }
 function showControls() {
-  if (controlWindow && !controlWindow.isDestroyed()) controlWindow.close();
-  controlWindow = undefined;
-  if (!prefs.desktopButtons) return;
+  if (plasmaWidget) return;
+  if (!prefs.desktopButtons) {
+    if (controlWindow && !controlWindow.isDestroyed()) controlWindow.close();
+    controlWindow = undefined;
+    return;
+  }
   const d = screen.getPrimaryDisplay();
-  controlWindow = secureWindow({width: 72, height: 32, x: d.workArea.x + 16, y: d.workArea.y + d.workArea.height - 48, frame: false, transparent: true, hasShadow: false, roundedCorners: false, thickFrame: false, resizable: false, maximizable: false, fullscreenable: false, focusable: process.platform === 'linux', skipTaskbar: process.platform !== 'linux', show: false, title: 'default_wallpaper — Controls'});
-  controlWindow.loadFile(path.join(__dirname, 'controls.html'));
-  controlWindow.once('ready-to-show', () => { if (!controlWindow?.isDestroyed()) { if(process.platform==='linux'&&process.env.XDG_SESSION_TYPE==='wayland')controlWindow.show();else controlWindow.showInactive();if(process.platform==='win32'){const handle=controlWindow.getNativeWindowHandle();safely(platform.lowerWindows(handle.length===8?handle.readBigUInt64LE().toString():String(handle.readUInt32LE()),app.isPackaged?path.join(process.resourcesPath,'set-wallpaper.ps1'):path.join(__dirname,'set-wallpaper.ps1')));} } });
+  const bounds = {width: 72, height: 32, x: d.workArea.x + 16, y: d.workArea.y + d.workArea.height - 48};
+  if (controlWindow && !controlWindow.isDestroyed()) {
+    const previous = controlWindow.getBounds();
+    if (previous.x !== bounds.x || previous.y !== bounds.y) controlWindow.setBounds(bounds);
+    return;
+  }
+  const win = secureWindow({...bounds, frame: false, transparent: true, hasShadow: false, roundedCorners: false, thickFrame: false, resizable: false, maximizable: false, fullscreenable: false, focusable: process.platform === 'linux', skipTaskbar: process.platform !== 'linux', show: false, title: 'default_wallpaper — Controls'});
+  controlWindow = win;
+  win.loadFile(path.join(__dirname, 'controls.html'));
+  win.once('ready-to-show', () => {
+    if (win.isDestroyed() || controlWindow !== win) return;
+    if (process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland') win.show();
+    else win.showInactive();
+    if (process.platform === 'win32') {
+      const handle = win.getNativeWindowHandle();
+      safely(platform.lowerWindows(
+        handle.length === 8 ? handle.readBigUInt64LE().toString() : String(handle.readUInt32LE()),
+        app.isPackaged ? path.join(process.resourcesPath, 'set-wallpaper.ps1') : path.join(__dirname, 'set-wallpaper.ps1')
+      ));
+    }
+  });
 }
 function registerShortcut(next) {
   if (next === prefs?.shortcut) return;
@@ -216,13 +246,20 @@ async function smokeTest() {
   await fs.writeFile(path.join(qa, 'report.json'), JSON.stringify(report, null, 2));
   clearTimeout(watchdog); console.log(JSON.stringify(report)); app.exit(0);
 }
-const hasLock = smoke || app.requestSingleInstanceLock();
+function runCommand(action) {
+  if (action === 'generate') safely(generate());
+  else if (action === 'save') safely(save());
+  else showSettings();
+}
+const hasLock = smoke || app.requestSingleInstanceLock({action: commandAction});
 if (!hasLock) app.quit();
 else {
-  app.on('second-instance', showSettings);
+  app.on('second-instance', (_event, _args, _directory, data) => {
+    initialized.then(() => runCommand(data?.action));
+  });
   app.on('window-all-closed', () => {});
   app.on('will-quit', () => { clearInterval(timer); globalShortcut.unregisterAll(); });
-  app.whenReady().then(async () => {
+  const initialized = app.whenReady().then(async () => {
     session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => callback({cancel: !/^(file:|data:|blob:|devtools:)/.test(details.url)}));
     await fs.mkdir(app.getPath('userData'), {recursive: true});
@@ -238,9 +275,16 @@ else {
     showControls();
     screen.on('display-added', () => { showControls(); safely(generate({refresh: true})); });
     screen.on('display-removed', () => { showControls(); safely(generate({refresh: true})); });
-    screen.on('display-metrics-changed', () => { showControls(); safely(generate({refresh: true})); });
+    screen.on('display-metrics-changed', (_event, _display, metrics) => {
+      if (metrics.some(name => ['bounds', 'scaleFactor', 'rotation'].includes(name))) {
+        showControls();
+        safely(generate({refresh: true}));
+      }
+    });
     timer = setInterval(() => { if (prefs.intervalMinutes > 0 && Date.now() - (current?.lastGeneration || 0) >= prefs.intervalMinutes * 60000) safely(generate()); }, 30000);
-    if (!stored) showSettings();
-    safely(generate({refresh: Boolean(current)}));
+    if (commandAction === 'settings' && (!stored || process.argv.includes('--settings'))) showSettings();
+    safely(generate({refresh: commandAction !== 'generate' && Boolean(current)}).then(() => {
+      if (commandAction === 'save') return save();
+    }));
   }).catch(e => { console.error(e); if (smoke) app.exit(1); else { error = e.message; publish(); } });
 }
